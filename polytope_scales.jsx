@@ -1491,7 +1491,7 @@ export default function PolytopeScales() {
   const [melodyAttack, setMelodyAttack] = useState(12);   // ms, displayed as ms, stored 0-2000
   const [melodyDecay, setMelodyDecay] = useState(100);     // ms
   const [melodySustain, setMelodySustain] = useState(70);  // 0-100%
-  const [melodyRelease, setMelodyRelease] = useState(150); // ms
+  const [melodyRelease, setMelodyRelease] = useState(1500); // ms
 
   // ─── FX STATE ──────────────────────────────────────────────
   const [fxMasterOn, setFxMasterOn] = useState(true);
@@ -1516,6 +1516,12 @@ export default function PolytopeScales() {
   const [voices, setVoices] = useState([makeDefaultVoice(0)]);
   const [selectedVoice, setSelectedVoice] = useState(0);
   const [voiceSteps, setVoiceSteps] = useState({}); // { voiceIdx: activeStepIdx }
+
+  // ─── CHORALE STATE ──────────────────────────────────────────
+  const [choraleActive, setChoraleActive] = useState(false);
+  const [choraleBpm, setChoraleBpm] = useState(80);
+  const [choraleVolume, setChoraleVolume] = useState(75);
+  const choraleRef = useRef({ active: false, timer: null, step: 0, prevChord: null });
 
   const canvasRef = useRef(null);
   const animRef = useRef(null);
@@ -1679,6 +1685,307 @@ export default function PolytopeScales() {
       seqRef.current.active = false;
     };
   }, [seqActive, seqBpm, voices]);
+
+  // ─── CHORALE ENGINE (BACH-STYLE 4-VOICE PROGRESSIONS) ───
+
+  // Build a full pitch pool spanning multiple octaves from scale tones (in cents)
+  function buildChoralePool(tones) {
+    const pool = [];
+    for (let oct = -1; oct <= 2; oct++) {
+      pool.push({ cents: oct * 1200, octave: oct });
+      for (const t of tones) {
+        pool.push({ cents: t.cents + oct * 1200, octave: oct, label: t.label });
+      }
+    }
+    pool.sort((a, b) => a.cents - b.cents);
+    return pool;
+  }
+
+  function snapToPool(pool, cents) {
+    let best = pool[0].cents, bestD = Infinity;
+    for (const p of pool) {
+      const d = Math.abs(p.cents - cents);
+      if (d < bestD) { bestD = d; best = p.cents; }
+    }
+    return best;
+  }
+
+  // Build chords from the ACTUAL intervals in this scale, not 12-TET targets.
+  // For each root, stack the 2nd and 4th scale degrees above it (wrapping).
+  // This produces triads native to whatever tuning the polytope gives us.
+  function buildScaleChords(tones) {
+    const full = [0, ...tones.map(t => t.cents)]; // full scale with root
+    const n = full.length;
+    if (n < 3) return full.map(r => ({ root: r, tones: [0] }));
+
+    const chords = [];
+    for (let i = 0; i < n; i++) {
+      const root = full[i];
+      // Stack in thirds: skip one scale degree each time (like diatonic triads)
+      // degree+2, degree+4 (mod scale size) — classic tertian stacking
+      const thirdIdx = (i + 2) % n;
+      const fifthIdx = (i + 4) % n;
+      let third = full[thirdIdx] - root;
+      let fifth = full[fifthIdx] - root;
+      if (third <= 0) third += 1200;
+      if (fifth <= 0) fifth += 1200;
+      // Also try stacking by 3 for larger scales (quartal-ish voicings)
+      if (n > 8) {
+        const altIdx = (i + 3) % n;
+        const alt5Idx = (i + 5) % n;
+        let altThird = full[altIdx] - root;
+        let altFifth = full[alt5Idx] - root;
+        if (altThird <= 0) altThird += 1200;
+        if (altFifth <= 0) altFifth += 1200;
+        // Pick whichever stacking gives a wider spread (more open sound)
+        if (altFifth - altThird > fifth - third) {
+          third = altThird;
+          fifth = altFifth;
+        }
+      }
+      chords.push({ root, tones: [0, third, fifth] });
+    }
+    return chords;
+  }
+
+  // Voice-lead 4 voices from previous chord to new chord
+  function voiceLeadChord(prevVoices, chordTones, rootCents, pool) {
+    const ranges = [
+      { min: -1200, max: 200 },   // Bass
+      { min: -200, max: 900 },    // Tenor
+      { min: 200, max: 1400 },    // Alto
+      { min: 500, max: 1900 },    // Soprano
+    ];
+
+    // All available pitches for this chord across octaves
+    const options = [];
+    for (const ct of chordTones) {
+      for (let oct = -2; oct <= 2; oct++) {
+        options.push(snapToPool(pool, rootCents + ct + oct * 1200));
+      }
+    }
+    // Deduplicate
+    const unique = [...new Set(options)].sort((a, b) => a - b);
+
+    const result = [0, 0, 0, 0];
+
+    if (!prevVoices) {
+      // First chord: pick an open voicing
+      // Bass: root in low octave
+      const bassOptions = unique.filter(c => c >= ranges[0].min && c <= ranges[0].max);
+      result[0] = bassOptions.length ? bassOptions[Math.floor(bassOptions.length / 2)] : snapToPool(pool, rootCents - 1200);
+
+      // Upper voices: spread chord tones across ranges
+      for (let v = 1; v < 4; v++) {
+        const inRange = unique.filter(c => c >= ranges[v].min && c <= ranges[v].max && c > result[v - 1] + 100);
+        if (inRange.length) {
+          // Pick from different parts of range per voice
+          const pick = v === 1 ? 0 : v === 2 ? Math.floor(inRange.length * 0.4) : Math.floor(inRange.length * 0.7);
+          result[v] = inRange[Math.min(pick, inRange.length - 1)];
+        } else {
+          result[v] = result[v - 1] + 300; // fallback spacing
+        }
+      }
+      result.sort((a, b) => a - b);
+      return result;
+    }
+
+    // Bass: ALWAYS moves to the chord root (in bass octave range).
+    // This is the key Bach rule: bass defines the harmony.
+    const bassRootOptions = [];
+    for (let oct = -2; oct <= 1; oct++) {
+      const c = snapToPool(pool, rootCents + oct * 1200);
+      if (c >= ranges[0].min && c <= ranges[0].max) bassRootOptions.push(c);
+    }
+    if (bassRootOptions.length > 0) {
+      // Pick the bass root closest to previous bass, but NOT the same pitch
+      // unless there's truly no alternative
+      const prevBass = prevVoices[0];
+      const sorted = bassRootOptions.sort((a, b) => Math.abs(a - prevBass) - Math.abs(b - prevBass));
+      // Prefer some motion: if closest is same pitch and there are others, take next
+      if (sorted.length > 1 && Math.abs(sorted[0] - prevBass) < 20) {
+        result[0] = sorted[1];
+      } else {
+        result[0] = sorted[0];
+      }
+    } else {
+      result[0] = snapToPool(pool, rootCents - 1200);
+    }
+
+    // Upper voices: voice-lead by proximity, with some randomness for variety
+    for (let v = 1; v < 4; v++) {
+      const prev = prevVoices[v];
+      const range = ranges[v];
+      const candidates = unique.filter(c => c >= range.min && c <= range.max);
+
+      if (candidates.length === 0) { result[v] = prev; continue; }
+
+      // Score each candidate — prefer small motion but add randomness
+      const scored = candidates.map(c => {
+        const motion = Math.abs(c - prev);
+        // Base score: motion cost (smaller = better)
+        let score = motion;
+        // Gentle penalty for large leaps (>500¢), but don't crush them
+        if (motion > 500) score += motion * 0.5;
+        // Small random jitter so we don't always pick the same resolution
+        score += Math.random() * 80;
+        // Bonus for contrary motion to bass (good voice leading)
+        const bassMotion = result[0] - prevVoices[0];
+        const voiceMotion = c - prev;
+        if (bassMotion !== 0 && Math.sign(voiceMotion) !== Math.sign(bassMotion)) {
+          score -= 30; // reward contrary motion
+        }
+        return { c, score };
+      });
+      scored.sort((a, b) => a.score - b.score);
+      result[v] = scored[0].c;
+    }
+
+    // Enforce ordering
+    result.sort((a, b) => a - b);
+
+    // Anti-cluster: push voices apart if too close
+    for (let i = 0; i < 3; i++) {
+      const minGap = i === 0 ? 200 : 80;
+      if (result[i + 1] - result[i] < minGap) {
+        const needed = result[i] + minGap;
+        const above = pool.filter(p => p.cents >= needed && p.cents <= ranges[Math.min(i + 1, 3)].max);
+        if (above.length) result[i + 1] = above[0].cents;
+      }
+    }
+
+    return result;
+  }
+
+  // Generate a chorale progression of N chords
+  function generateChoraleProgression(tones, length = 8) {
+    if (tones.length < 2) return [];
+
+    const pool = buildChoralePool(tones);
+    const chords = buildScaleChords(tones);
+    if (chords.length === 0) return [];
+
+    const progression = [];
+    let prevVoices = null;
+
+    // Build root sequence: I - (wander) - V - I cadence
+    // Use chord indices, not just root cents
+    const n = chords.length;
+    const domIdx = chords.reduce((bi, ch, i) =>
+      Math.abs(ch.root - 700) < Math.abs(chords[bi].root - 700) ? i : bi, 0);
+    const subIdx = chords.reduce((bi, ch, i) =>
+      Math.abs(ch.root - 500) < Math.abs(chords[bi].root - 500) ? i : bi, 0);
+
+    const seq = [];
+    for (let i = 0; i < length; i++) {
+      if (i === 0 || i === length - 1) {
+        seq.push(0); // tonic
+      } else if (i === length - 2) {
+        seq.push(domIdx); // dominant cadence
+      } else if (i === 1) {
+        seq.push(subIdx);
+      } else {
+        // Random walk: pick from neighbors of previous chord index
+        const prev = seq[i - 1];
+        const radius = Math.max(1, Math.floor(n * 0.3));
+        const candidates = [];
+        for (let j = -radius; j <= radius; j++) {
+          const idx = ((prev + j) % n + n) % n;
+          candidates.push(idx);
+        }
+        // Weighted random — favor closer indices
+        const pick = candidates[Math.floor(Math.random() * candidates.length)];
+        seq.push(pick);
+      }
+    }
+
+    for (let i = 0; i < length; i++) {
+      const chord = chords[seq[i]];
+      const voiced = voiceLeadChord(prevVoices, chord.tones, chord.root, pool);
+      progression.push({ root: chord.root, tones: chord.tones, voices: voiced });
+      prevVoices = voiced;
+    }
+
+    return progression;
+  }
+
+  // Chorale sequencer effect
+  const choraleVolumeRef = useRef(choraleVolume);
+  choraleVolumeRef.current = choraleVolume;
+
+  // Key derived from scale content so effect restarts when scale changes
+  const choraleScaleKey = useMemo(() => classified.map(t => t.cents.toFixed(1)).join(","), [classified]);
+
+  useEffect(() => {
+    if (choraleRef.current.timer) {
+      clearInterval(choraleRef.current.timer);
+      choraleRef.current.timer = null;
+    }
+
+    if (!choraleActive) {
+      choraleRef.current.active = false;
+      choraleRef.current.prevChord = null;
+      choraleRef.current.step = 0;
+      return;
+    }
+
+    if (!audioRef.current) audioRef.current = new (window.AudioContext || window.webkitAudioContext)();
+    if (!fxRef.current) fxRef.current = createFXChain(audioRef.current);
+    const ctx = audioRef.current;
+    choraleRef.current.active = true;
+
+    // Generate a progression from current scale
+    const tones = scaleRef.current;
+    const progression = generateChoraleProgression(tones, 8);
+    if (progression.length === 0) return;
+
+    let step = 0;
+
+    function tick() {
+      if (!choraleRef.current.active) return;
+
+      const chord = progression[step % progression.length];
+      const now = ctx.currentTime;
+      const beatDur = 60 / choraleBpm;
+      const noteDur = beatDur * 0.9;
+      const vol = (choraleVolumeRef.current / 100) * 0.7;
+
+      // Play each voice with slight timing humanization
+      chord.voices.forEach((cents, vi) => {
+        const freq = baseFreq * Math.pow(2, cents / 1200);
+        const offset = vi * 0.008; // subtle stagger for realism
+        const voiceVol = vi === 0 ? vol * 1.1 : vi === 3 ? vol * 0.9 : vol;
+        playNote(ctx, freq, noteDur, now + offset, voiceVol,
+          fxRef.current ? fxRef.current.input : undefined,
+          melodyTimbreRef.current, melodyAdsrRef.current);
+      });
+
+      step++;
+
+      // When we finish the progression, generate a new one for variety
+      if (step % progression.length === 0) {
+        const newTones = scaleRef.current;
+        const newProg = generateChoraleProgression(newTones, 8);
+        if (newProg.length > 0) {
+          progression.length = 0;
+          progression.push(...newProg);
+        }
+        step = 0;
+      }
+    }
+
+    const beatMs = (60 / choraleBpm) * 1000;
+    tick();
+    choraleRef.current.timer = setInterval(tick, beatMs);
+
+    return () => {
+      if (choraleRef.current.timer) {
+        clearInterval(choraleRef.current.timer);
+        choraleRef.current.timer = null;
+      }
+      choraleRef.current.active = false;
+    };
+  }, [choraleActive, choraleBpm, choraleScaleKey]);
 
   // ─── FX CHAIN LIFECYCLE ─────────────────────────────────
 
@@ -1861,7 +2168,7 @@ export default function PolytopeScales() {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
-    const W = canvas.width = 520;
+    const W = canvas.width = 680;
     const H = canvas.height = 520;
 
     let stars = Array.from({ length: 80 }, () => ({
@@ -1886,7 +2193,7 @@ export default function PolytopeScales() {
       const rot = rotRef.current;
 
       // Background
-      const grad = ctx.createRadialGradient(W/2, H/2, 0, W/2, H/2, W * 0.7);
+      const grad = ctx.createRadialGradient(W/2, H/2, 0, W/2, H/2, Math.max(W, H) * 0.7);
       grad.addColorStop(0, "#0a0a18");
       grad.addColorStop(1, "#030308");
       ctx.fillStyle = grad;
@@ -2238,7 +2545,7 @@ export default function PolytopeScales() {
             POLYTOPE
           </h1>
           <div style={{ fontSize: 8, color: "#505070", marginTop: 1, letterSpacing: 1 }}>
-            Rotate a shape · hear its shadow
+            The sound of symmetry
           </div>
         </div>
         <button onClick={() => setShowTheory(!showTheory)} style={{
@@ -2270,53 +2577,64 @@ export default function PolytopeScales() {
       {/* ═══ HORIZONTAL POLYTOPE BAR ═══ */}
       <div style={{ background: panelBg, border: `1px solid ${border}`, borderRadius: 4, padding: "6px 10px", marginBottom: 8, flexShrink: 0 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "nowrap" }}>
-          {/* Shape buttons — full names, fixed widths */}
+          {/* Shape buttons with inline ◀ ▶ dimension arrows */}
           {POLYTOPE_FAMILIES.map((f, idx) => {
             const dim = familyDims[f.id] || f.defaultDim;
             const sel = idx === familyIdx;
             const fullName = f.names[dim] || `${dim}D ${f.fallback}`;
+            const hasDims = f.minDim < f.maxDim;
+            const canDec = hasDims && dim > f.minDim;
+            const canInc = hasDims && dim < f.maxDim;
             // Compute widest name across all dims so button width stays stable
             let maxLen = fullName.length;
             for (let d = f.minDim; d <= f.maxDim; d++) {
               const n = f.names[d] || `${d}D ${f.fallback}`;
               if (n.length > maxLen) maxLen = n.length;
             }
+            const nameWidth = Math.ceil(maxLen * 7.5) + 16;
+            const showArrows = sel && hasDims;
             return (
-              <button key={f.id} onClick={() => { setFamilyIdx(idx); setAutoRotate(true); }} style={{
-                background: sel ? `${f.color}18` : "transparent",
-                border: `1px solid ${sel ? f.color + "60" : border}`,
-                color: sel ? f.color : "#606080",
-                padding: "4px 8px", borderRadius: 3, cursor: "pointer",
-                fontSize: 11, letterSpacing: 0.3, transition: "all 0.2s",
-                whiteSpace: "nowrap", fontWeight: 600,
-                width: `${Math.ceil(maxLen * 7.5) + 16}px`, textAlign: "center", boxSizing: "border-box"
-              }}>
-                {fullName}
-              </button>
+              <div key={f.id} style={{ display: "flex", alignItems: "center", gap: 0, flexShrink: 0 }}>
+                {showArrows && (
+                  <button onClick={(e) => { e.stopPropagation(); setFamilyDims(d => ({ ...d, [f.id]: Math.max(f.minDim, dim - 1) })); }}
+                    disabled={!canDec}
+                    style={{
+                      width: 18, height: 26, padding: 0, border: `1px solid ${f.color}40`,
+                      borderRight: "none", borderRadius: "3px 0 0 3px",
+                      background: canDec ? `${f.color}10` : "transparent",
+                      color: canDec ? f.color : "#303050",
+                      cursor: canDec ? "pointer" : "default", fontSize: 10, lineHeight: 1,
+                      transition: "all 0.2s", display: "flex", alignItems: "center", justifyContent: "center"
+                    }}>◀</button>
+                )}
+                <button onClick={() => { setFamilyIdx(idx); setAutoRotate(true); }} style={{
+                  background: sel ? `${f.color}18` : "transparent",
+                  border: `1px solid ${sel ? f.color + "60" : border}`,
+                  color: sel ? f.color : "#606080",
+                  padding: "4px 8px",
+                  borderRadius: showArrows ? 0 : 3,
+                  cursor: "pointer",
+                  fontSize: 11, letterSpacing: 0.3, transition: "all 0.2s",
+                  whiteSpace: "nowrap", fontWeight: 600,
+                  width: `${nameWidth}px`, textAlign: "center", boxSizing: "border-box"
+                }}>
+                  {fullName}
+                </button>
+                {showArrows && (
+                  <button onClick={(e) => { e.stopPropagation(); setFamilyDims(d => ({ ...d, [f.id]: Math.min(f.maxDim, dim + 1) })); }}
+                    disabled={!canInc}
+                    style={{
+                      width: 18, height: 26, padding: 0, border: `1px solid ${f.color}40`,
+                      borderLeft: "none", borderRadius: "0 3px 3px 0",
+                      background: canInc ? `${f.color}10` : "transparent",
+                      color: canInc ? f.color : "#303050",
+                      cursor: canInc ? "pointer" : "default", fontSize: 10, lineHeight: 1,
+                      transition: "all 0.2s", display: "flex", alignItems: "center", justifyContent: "center"
+                    }}>▶</button>
+                )}
+              </div>
             );
           })}
-
-          <div style={{ width: 1, height: 22, background: border, flexShrink: 0 }} />
-
-          {/* Dimension +/- for selected */}
-          <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
-            <span style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 0.5 }}>Dimensions</span>
-            <button onClick={() => setFamilyDims(d => ({ ...d, [family.id]: Math.max(family.minDim, currentDim - 1) }))}
-              disabled={currentDim <= family.minDim || family.minDim >= family.maxDim}
-              style={{
-                width: 20, height: 22, padding: 0, border: `1px solid ${border}`, borderRadius: 3,
-                background: "transparent", color: currentDim <= family.minDim ? "#303050" : "#808090",
-                cursor: currentDim <= family.minDim ? "default" : "pointer", fontSize: 12, lineHeight: 1
-              }}>−</button>
-            <span style={{ fontSize: 10, color: poly.color, fontWeight: 600, width: 18, textAlign: "center" }}>{currentDim}D</span>
-            <button onClick={() => setFamilyDims(d => ({ ...d, [family.id]: Math.min(family.maxDim, currentDim + 1) }))}
-              disabled={currentDim >= family.maxDim || family.minDim >= family.maxDim}
-              style={{
-                width: 20, height: 22, padding: 0, border: `1px solid ${border}`, borderRadius: 3,
-                background: "transparent", color: currentDim >= family.maxDim ? "#303050" : "#808090",
-                cursor: currentDim >= family.maxDim ? "default" : "pointer", fontSize: 12, lineHeight: 1
-              }}>+</button>
-          </div>
 
           <div style={{ width: 1, height: 22, background: border, flexShrink: 0 }} />
 
@@ -2336,6 +2654,59 @@ export default function PolytopeScales() {
 
         {/* ═══ LEFT: Unified Sound Column ═══ */}
         <div style={{ display: "flex", flexDirection: "column", gap: 5, minHeight: 0, overflowY: "auto", overflowX: "hidden" }}>
+
+          {/* ══════════ CHORALE SECTION ══════════ */}
+          <div style={{ background: panelBg, border: `1px solid ${choraleActive ? poly.color + "40" : border}`, borderRadius: 4, padding: 8, transition: "border-color 0.3s", flexShrink: 0 }}>
+            <div style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 1.5, marginBottom: 5 }}>Chorale</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+              <button onClick={() => soundMasterOn && setChoraleActive(!choraleActive)} style={{
+                background: choraleActive ? `${poly.color}25` : "transparent",
+                border: `1px solid ${choraleActive ? poly.color + "60" : border}`,
+                color: choraleActive ? poly.color : "#505070",
+                padding: "4px 12px", borderRadius: 4, cursor: "pointer", fontSize: 10,
+                fontWeight: 600, letterSpacing: 1, transition: "all 0.2s",
+                opacity: soundMasterOn ? 1 : 0.3
+              }}>{choraleActive ? "⏹ STOP" : "▶ PLAY CHORDS"}</button>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ flex: 1 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9 }}>
+                  <span style={{ color: "#505070" }}>Tempo</span>
+                  <span style={{ color: poly.color }}>{choraleBpm} BPM</span>
+                </div>
+                <input type="range" min={20} max={400} value={choraleBpm}
+                  onChange={e => setChoraleBpm(+e.target.value)}
+                  style={{ width: "100%", accentColor: poly.color }} />
+              </div>
+              <div style={{ flex: 1 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9 }}>
+                  <span style={{ color: "#505070" }}>Vol</span>
+                  <span style={{ color: poly.color }}>{choraleVolume}%</span>
+                </div>
+                <input type="range" min={0} max={100} value={choraleVolume}
+                  onChange={e => setChoraleVolume(+e.target.value)}
+                  style={{ width: "100%", accentColor: poly.color }} />
+              </div>
+            </div>
+            <div style={{ fontSize: 8, color: "#404060", marginTop: 4, lineHeight: 1.4 }}>
+              4-voice SATB · {classified.length}-tone scale
+            </div>
+          </div>
+
+          {/* ══════════ TIMBRE SECTION ══════════ */}
+          <div style={{ background: panelBg, border: `1px solid ${border}`, borderRadius: 4, padding: 8, flexShrink: 0 }}>
+            <div style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 1, marginBottom: 3 }}>Timbre</div>
+            <div style={{ display: "flex", gap: 2 }}>
+              {TIMBRES.map((t, i) => (
+                <button key={t.id} onClick={() => setMelodyTimbre(i)} style={{
+                  flex: 1, background: melodyTimbre === i ? `${poly.color}18` : "transparent",
+                  border: `1px solid ${melodyTimbre === i ? poly.color + "50" : border}`,
+                  color: melodyTimbre === i ? poly.color : "#505070",
+                  padding: "3px 0", borderRadius: 2, cursor: "pointer", fontSize: 9, transition: "all 0.15s"
+                }}>{t.label}</button>
+              ))}
+            </div>
+          </div>
 
           {/* ══════════ MELODY SECTION ══════════ */}
           <div style={{ background: panelBg, border: `1px solid ${seqActive ? poly.color + "40" : border}`, borderRadius: 4, padding: 8, transition: "border-color 0.3s", flexShrink: 0 }}>
@@ -2367,21 +2738,6 @@ export default function PolytopeScales() {
                   style={{ width: "100%", accentColor: poly.color }} />
               </div>
             </div>
-
-            {/* Timbre selector */}
-            <div style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 1, marginBottom: 3 }}>Timbre</div>
-            <div style={{ display: "flex", gap: 2, marginBottom: 6 }}>
-              {TIMBRES.map((t, i) => (
-                <button key={t.id} onClick={() => setMelodyTimbre(i)} style={{
-                  flex: 1, background: melodyTimbre === i ? `${poly.color}18` : "transparent",
-                  border: `1px solid ${melodyTimbre === i ? poly.color + "50" : border}`,
-                  color: melodyTimbre === i ? poly.color : "#505070",
-                  padding: "3px 0", borderRadius: 2, cursor: "pointer", fontSize: 9, transition: "all 0.15s"
-                }}>{t.label}</button>
-              ))}
-            </div>
-
-            <div style={{ borderTop: `1px solid ${border}`, margin: "0 -8px", marginBottom: 6 }} />
 
             {/* Voices */}
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
@@ -2484,9 +2840,10 @@ export default function PolytopeScales() {
               );
             })()}
 
-            <div style={{ borderTop: `1px solid ${border}`, margin: "6px -8px", marginBottom: 6 }} />
+          </div>
 
-            {/* ADSR — vertical sliders (below voices) */}
+          {/* ══════════ ADSR SECTION ══════════ */}
+          <div style={{ background: panelBg, border: `1px solid ${border}`, borderRadius: 4, padding: 8, flexShrink: 0 }}>
             <div style={{ display: "flex", alignItems: "flex-start", gap: 4, marginBottom: 2 }}>
               <span style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 1, marginTop: 2 }}>ADSR</span>
               <div style={{ flex: 1, display: "flex", justifyContent: "space-around" }}>
@@ -2506,70 +2863,6 @@ export default function PolytopeScales() {
                 ))}
               </div>
             </div>
-          </div>
-
-          {/* ══════════ DRONES SECTION ══════════ */}
-          <div style={{ background: panelBg, border: `1px solid ${mixerActive ? poly.color + "40" : border}`, borderRadius: 4, padding: 8, transition: "border-color 0.3s", flexShrink: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 4, marginBottom: 5 }}>
-              <div style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 1.5, flex: 1 }}>Drones</div>
-              <button onClick={() => { if (soundMasterOn) setMixerActive(!mixerActive); }} style={{
-                background: mixerActive ? `${poly.color}20` : "transparent",
-                border: `1px solid ${mixerActive ? poly.color + "50" : border}`,
-                color: mixerActive ? poly.color : "#505070",
-                padding: "1px 6px", borderRadius: 2, cursor: "pointer", fontSize: 9, transition: "all 0.2s",
-                opacity: soundMasterOn ? 1 : 0.3
-              }}>{mixerActive ? "ON" : "OFF"}</button>
-              <input type="range" min={0} max={100} value={mixerVolume}
-                onChange={e => setMixerVolume(+e.target.value)}
-                style={{ width: 50, accentColor: poly.color }} />
-            </div>
-
-            {/* Triangle mixer */}
-            {(() => {
-              const handlePos = weightsToXY(mixWeights);
-              const synthColor = poly.color;
-              const fmColor = "#d08050";
-              const dualColor = "#50b0e0";
-              return (
-                <svg
-                  width="100%" viewBox="0 0 220 200" style={{ display: "block", maxHeight: 130, cursor: mixerActive ? "crosshair" : "default", userSelect: "none", touchAction: "none" }}
-                  onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); mixDragRef.current = true; handleMixerPointer(e, e.currentTarget); }}
-                  onPointerMove={e => { if (!mixDragRef.current) return; handleMixerPointer(e, e.currentTarget); }}
-                  onPointerUp={() => { mixDragRef.current = false; }}
-                  onPointerCancel={() => { mixDragRef.current = false; }}
-                >
-                  <defs>
-                    <linearGradient id="triGrad" x1="110" y1="12" x2="110" y2="178" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stopColor={synthColor} stopOpacity="0.06"/>
-                      <stop offset="100%" stopColor="#0c0c1a" stopOpacity="0.01"/>
-                    </linearGradient>
-                    <filter id="mixGlow"><feGaussianBlur stdDeviation="3" result="blur"/>
-                      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
-                    </filter>
-                  </defs>
-                  <polygon points="110,12 14,178 206,178" fill="url(#triGrad)" stroke={mixerActive ? `${poly.color}30` : `${border}`} strokeWidth="0.8"/>
-                  {[0.33, 0.66].map(t => {
-                    const lx1 = TRI_A.x + (TRI_B.x - TRI_A.x) * t, ly1 = TRI_A.y + (TRI_B.y - TRI_A.y) * t;
-                    const lx2 = TRI_A.x + (TRI_C.x - TRI_A.x) * t, ly2 = TRI_A.y + (TRI_C.y - TRI_A.y) * t;
-                    return <line key={t} x1={lx1} y1={ly1} x2={lx2} y2={ly2} stroke={border} strokeWidth="0.4" opacity="0.4"/>;
-                  })}
-                  <text x={110} y={8} textAnchor="middle" fill={synthActive ? synthColor : "#404060"} fontSize="7" fontFamily="monospace">ADD</text>
-                  <text x={10} y={192} textAnchor="start" fill={fmActive ? fmColor : "#404060"} fontSize="7" fontFamily="monospace">FM</text>
-                  <text x={210} y={192} textAnchor="end" fill={dualActive ? dualColor : "#404060"} fontSize="7" fontFamily="monospace">DUAL</text>
-                  <circle cx={TRI_A.x} cy={TRI_A.y} r={synthActive ? 4 : 2.5} fill={synthActive ? synthColor : "#303050"} opacity={synthActive ? 0.8 : 0.3}/>
-                  <circle cx={TRI_B.x} cy={TRI_B.y} r={fmActive ? 4 : 2.5} fill={fmActive ? fmColor : "#303050"} opacity={fmActive ? 0.8 : 0.3}/>
-                  <circle cx={TRI_C.x} cy={TRI_C.y} r={dualActive ? 4 : 2.5} fill={dualActive ? dualColor : "#303050"} opacity={dualActive ? 0.8 : 0.3}/>
-                  {mixerActive && <>
-                    <line x1={handlePos.x} y1={handlePos.y} x2={TRI_A.x} y2={TRI_A.y} stroke={synthColor} strokeWidth="0.4" opacity={mixWeights.wA * 0.5}/>
-                    <line x1={handlePos.x} y1={handlePos.y} x2={TRI_B.x} y2={TRI_B.y} stroke={fmColor} strokeWidth="0.4" opacity={mixWeights.wB * 0.5}/>
-                    <line x1={handlePos.x} y1={handlePos.y} x2={TRI_C.x} y2={TRI_C.y} stroke={dualColor} strokeWidth="0.4" opacity={mixWeights.wC * 0.5}/>
-                    <circle cx={handlePos.x} cy={handlePos.y} r={10} fill={poly.color} opacity="0.08" filter="url(#mixGlow)"/>
-                    <circle cx={handlePos.x} cy={handlePos.y} r={5} fill={bg} stroke={poly.color} strokeWidth="1.2"/>
-                    <circle cx={handlePos.x} cy={handlePos.y} r={2} fill={poly.color}/>
-                  </>}
-                </svg>
-              );
-            })()}
           </div>
 
           {/* ══════════ FX SECTION ══════════ */}
@@ -2650,6 +2943,70 @@ export default function PolytopeScales() {
               ))}
             </div>
           </div>
+
+          {/* ══════════ DRONES SECTION ══════════ */}
+          <div style={{ background: panelBg, border: `1px solid ${mixerActive ? poly.color + "40" : border}`, borderRadius: 4, padding: 8, transition: "border-color 0.3s", flexShrink: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 4, marginBottom: 5 }}>
+              <div style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 1.5, flex: 1 }}>Drones</div>
+              <button onClick={() => { if (soundMasterOn) setMixerActive(!mixerActive); }} style={{
+                background: mixerActive ? `${poly.color}20` : "transparent",
+                border: `1px solid ${mixerActive ? poly.color + "50" : border}`,
+                color: mixerActive ? poly.color : "#505070",
+                padding: "1px 6px", borderRadius: 2, cursor: "pointer", fontSize: 9, transition: "all 0.2s",
+                opacity: soundMasterOn ? 1 : 0.3
+              }}>{mixerActive ? "ON" : "OFF"}</button>
+              <input type="range" min={0} max={100} value={mixerVolume}
+                onChange={e => setMixerVolume(+e.target.value)}
+                style={{ width: 50, accentColor: poly.color }} />
+            </div>
+
+            {/* Triangle mixer */}
+            {(() => {
+              const handlePos = weightsToXY(mixWeights);
+              const synthColor = poly.color;
+              const fmColor = "#d08050";
+              const dualColor = "#50b0e0";
+              return (
+                <svg
+                  width="100%" viewBox="0 0 220 200" style={{ display: "block", maxHeight: 130, cursor: mixerActive ? "crosshair" : "default", userSelect: "none", touchAction: "none" }}
+                  onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); mixDragRef.current = true; handleMixerPointer(e, e.currentTarget); }}
+                  onPointerMove={e => { if (!mixDragRef.current) return; handleMixerPointer(e, e.currentTarget); }}
+                  onPointerUp={() => { mixDragRef.current = false; }}
+                  onPointerCancel={() => { mixDragRef.current = false; }}
+                >
+                  <defs>
+                    <linearGradient id="triGrad" x1="110" y1="12" x2="110" y2="178" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stopColor={synthColor} stopOpacity="0.06"/>
+                      <stop offset="100%" stopColor="#0c0c1a" stopOpacity="0.01"/>
+                    </linearGradient>
+                    <filter id="mixGlow"><feGaussianBlur stdDeviation="3" result="blur"/>
+                      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+                    </filter>
+                  </defs>
+                  <polygon points="110,12 14,178 206,178" fill="url(#triGrad)" stroke={mixerActive ? `${poly.color}30` : `${border}`} strokeWidth="0.8"/>
+                  {[0.33, 0.66].map(t => {
+                    const lx1 = TRI_A.x + (TRI_B.x - TRI_A.x) * t, ly1 = TRI_A.y + (TRI_B.y - TRI_A.y) * t;
+                    const lx2 = TRI_A.x + (TRI_C.x - TRI_A.x) * t, ly2 = TRI_A.y + (TRI_C.y - TRI_A.y) * t;
+                    return <line key={t} x1={lx1} y1={ly1} x2={lx2} y2={ly2} stroke={border} strokeWidth="0.4" opacity="0.4"/>;
+                  })}
+                  <text x={110} y={8} textAnchor="middle" fill={synthActive ? synthColor : "#404060"} fontSize="7" fontFamily="monospace">ADD</text>
+                  <text x={10} y={192} textAnchor="start" fill={fmActive ? fmColor : "#404060"} fontSize="7" fontFamily="monospace">FM</text>
+                  <text x={210} y={192} textAnchor="end" fill={dualActive ? dualColor : "#404060"} fontSize="7" fontFamily="monospace">DUAL</text>
+                  <circle cx={TRI_A.x} cy={TRI_A.y} r={synthActive ? 4 : 2.5} fill={synthActive ? synthColor : "#303050"} opacity={synthActive ? 0.8 : 0.3}/>
+                  <circle cx={TRI_B.x} cy={TRI_B.y} r={fmActive ? 4 : 2.5} fill={fmActive ? fmColor : "#303050"} opacity={fmActive ? 0.8 : 0.3}/>
+                  <circle cx={TRI_C.x} cy={TRI_C.y} r={dualActive ? 4 : 2.5} fill={dualActive ? dualColor : "#303050"} opacity={dualActive ? 0.8 : 0.3}/>
+                  {mixerActive && <>
+                    <line x1={handlePos.x} y1={handlePos.y} x2={TRI_A.x} y2={TRI_A.y} stroke={synthColor} strokeWidth="0.4" opacity={mixWeights.wA * 0.5}/>
+                    <line x1={handlePos.x} y1={handlePos.y} x2={TRI_B.x} y2={TRI_B.y} stroke={fmColor} strokeWidth="0.4" opacity={mixWeights.wB * 0.5}/>
+                    <line x1={handlePos.x} y1={handlePos.y} x2={TRI_C.x} y2={TRI_C.y} stroke={dualColor} strokeWidth="0.4" opacity={mixWeights.wC * 0.5}/>
+                    <circle cx={handlePos.x} cy={handlePos.y} r={10} fill={poly.color} opacity="0.08" filter="url(#mixGlow)"/>
+                    <circle cx={handlePos.x} cy={handlePos.y} r={5} fill={bg} stroke={poly.color} strokeWidth="1.2"/>
+                    <circle cx={handlePos.x} cy={handlePos.y} r={2} fill={poly.color}/>
+                  </>}
+                </svg>
+              );
+            })()}
+          </div>
         </div>
 
         {/* ═══ CENTER: Canvas ═══ */}
@@ -2662,7 +3019,7 @@ export default function PolytopeScales() {
             onTouchStart={handleTouchStart}
             onTouchMove={handleTouchMove}
             onTouchEnd={() => { dragRef.current = null; }}
-            style={{ height: "100%", aspectRatio: "1", borderRadius: 6, cursor: autoRotate ? "grab" : "grabbing", border: `1px solid ${border}`, display: "block", maxWidth: "100%" }}
+            style={{ height: "100%", aspectRatio: "680/520", borderRadius: 6, cursor: autoRotate ? "grab" : "grabbing", border: `1px solid ${border}`, display: "block", maxWidth: "100%" }}
           />
           <button onClick={() => setAutoRotate(!autoRotate)} title={autoRotate ? "Pause rotation" : "Resume rotation"} style={{
             position: "absolute", top: 8, left: 8,
