@@ -342,7 +342,7 @@ const POLYTOPE_FAMILIES = [
   // ── Scalable families (any dimension) ──
   { id: "simplex", category: "regular", tuning: "cps", names: SIMPLEX_NAMES, fallback: "Simplex",
     generator: makeSimplexVertices, color: "#f0c050", numClass: "rational",
-    minDim: 3, maxDim: 7, defaultDim: 3,
+    minDim: 3, maxDim: 7, defaultDim: 3, visualScale: 1.8,
     desc: d => `${d}D simplex. ${d+1} vertices — CPS: each vertex = one harmonic factor.` },
   { id: "hypercube", category: "regular", tuning: "lattice", names: HYPERCUBE_NAMES, fallback: "Hypercube",
     generator: makeHypercubeVertices, color: "#8080f0", numClass: "algebraic",
@@ -2576,8 +2576,8 @@ export default function PolytopeScales() {
 
       {/* ═══ HORIZONTAL POLYTOPE BAR ═══ */}
       <div style={{ background: panelBg, border: `1px solid ${border}`, borderRadius: 4, padding: "6px 10px", marginBottom: 8, flexShrink: 0 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "nowrap" }}>
-          {/* Shape buttons with inline ◀ ▶ dimension arrows */}
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 6, flexWrap: "nowrap" }}>
+          {/* Shape buttons with dimension stepper below */}
           {POLYTOPE_FAMILIES.map((f, idx) => {
             const dim = familyDims[f.id] || f.defaultDim;
             const sel = idx === familyIdx;
@@ -2592,27 +2592,14 @@ export default function PolytopeScales() {
               if (n.length > maxLen) maxLen = n.length;
             }
             const nameWidth = Math.ceil(maxLen * 7.5) + 16;
-            const showArrows = sel && hasDims;
             return (
-              <div key={f.id} style={{ display: "flex", alignItems: "center", gap: 0, flexShrink: 0 }}>
-                {showArrows && (
-                  <button onClick={(e) => { e.stopPropagation(); setFamilyDims(d => ({ ...d, [f.id]: Math.max(f.minDim, dim - 1) })); }}
-                    disabled={!canDec}
-                    style={{
-                      width: 18, height: 26, padding: 0, border: `1px solid ${f.color}40`,
-                      borderRight: "none", borderRadius: "3px 0 0 3px",
-                      background: canDec ? `${f.color}10` : "transparent",
-                      color: canDec ? f.color : "#303050",
-                      cursor: canDec ? "pointer" : "default", fontSize: 10, lineHeight: 1,
-                      transition: "all 0.2s", display: "flex", alignItems: "center", justifyContent: "center"
-                    }}>◀</button>
-                )}
+              <div key={f.id} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 0, flexShrink: 0, alignSelf: "flex-start" }}>
                 <button onClick={() => { setFamilyIdx(idx); setAutoRotate(true); }} style={{
                   background: sel ? `${f.color}18` : "transparent",
                   border: `1px solid ${sel ? f.color + "60" : border}`,
                   color: sel ? f.color : "#606080",
                   padding: "4px 8px",
-                  borderRadius: showArrows ? 0 : 3,
+                  borderRadius: hasDims ? "3px 3px 0 0" : 3,
                   cursor: "pointer",
                   fontSize: 11, letterSpacing: 0.3, transition: "all 0.2s",
                   whiteSpace: "nowrap", fontWeight: 600,
@@ -2620,26 +2607,46 @@ export default function PolytopeScales() {
                 }}>
                   {fullName}
                 </button>
-                {showArrows && (
-                  <button onClick={(e) => { e.stopPropagation(); setFamilyDims(d => ({ ...d, [f.id]: Math.min(f.maxDim, dim + 1) })); }}
-                    disabled={!canInc}
-                    style={{
-                      width: 18, height: 26, padding: 0, border: `1px solid ${f.color}40`,
-                      borderLeft: "none", borderRadius: "0 3px 3px 0",
-                      background: canInc ? `${f.color}10` : "transparent",
-                      color: canInc ? f.color : "#303050",
-                      cursor: canInc ? "pointer" : "default", fontSize: 10, lineHeight: 1,
-                      transition: "all 0.2s", display: "flex", alignItems: "center", justifyContent: "center"
-                    }}>▶</button>
+                {hasDims && (
+                  <div style={{
+                    display: "flex", alignItems: "center", justifyContent: "space-between", gap: 0,
+                    width: `${nameWidth}px`, boxSizing: "border-box",
+                    background: sel ? `${f.color}08` : "transparent",
+                    border: `1px solid ${sel ? f.color + "40" : border}`,
+                    borderTop: "none", borderRadius: "0 0 3px 3px",
+                    padding: "0", transition: "all 0.2s"
+                  }}>
+                    <button onClick={(e) => { e.stopPropagation(); setFamilyDims(d => ({ ...d, [f.id]: Math.max(f.minDim, dim - 1) })); setFamilyIdx(idx); setAutoRotate(true); }}
+                      disabled={!canDec}
+                      style={{
+                        background: "none", border: "none", padding: "2px 8px",
+                        color: canDec ? (sel ? f.color : "#606080") : "#303050",
+                        cursor: canDec ? "pointer" : "default",
+                        fontSize: 12, fontWeight: 700, lineHeight: 1, transition: "color 0.2s"
+                      }}>−</button>
+                    <span style={{
+                      fontSize: 9, fontWeight: 600, letterSpacing: 0.3,
+                      color: sel ? f.color : "#505070",
+                      textAlign: "center", transition: "color 0.2s"
+                    }}>{dim}D</span>
+                    <button onClick={(e) => { e.stopPropagation(); setFamilyDims(d => ({ ...d, [f.id]: Math.min(f.maxDim, dim + 1) })); setFamilyIdx(idx); setAutoRotate(true); }}
+                      disabled={!canInc}
+                      style={{
+                        background: "none", border: "none", padding: "2px 8px",
+                        color: canInc ? (sel ? f.color : "#606080") : "#303050",
+                        cursor: canInc ? "pointer" : "default",
+                        fontSize: 12, fontWeight: 700, lineHeight: 1, transition: "color 0.2s"
+                      }}>+</button>
+                  </div>
                 )}
               </div>
             );
           })}
 
-          <div style={{ width: 1, height: 22, background: border, flexShrink: 0 }} />
+          <div style={{ width: 1, height: 22, background: border, flexShrink: 0, alignSelf: "center" }} />
 
           {/* Merge tolerance */}
-          <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, alignSelf: "center" }}>
             <span style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 0.5 }}>Note merge</span>
             <input type="range" min={5} max={80} value={mergeTolerance}
               onChange={e => setMergeTolerance(+e.target.value)}
@@ -2658,21 +2665,27 @@ export default function PolytopeScales() {
           {/* ══════════ CHORALE SECTION ══════════ */}
           <div style={{ background: panelBg, border: `1px solid ${choraleActive ? poly.color + "40" : border}`, borderRadius: 4, padding: 8, transition: "border-color 0.3s", flexShrink: 0 }}>
             <div style={{ fontSize: 9, color: "#505070", textTransform: "uppercase", letterSpacing: 1.5, marginBottom: 5 }}>Chorale</div>
+
+            {/* Transport */}
             <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
               <button onClick={() => soundMasterOn && setChoraleActive(!choraleActive)} style={{
                 background: choraleActive ? `${poly.color}25` : "transparent",
                 border: `1px solid ${choraleActive ? poly.color + "60" : border}`,
                 color: choraleActive ? poly.color : "#505070",
-                padding: "4px 12px", borderRadius: 4, cursor: "pointer", fontSize: 10,
-                fontWeight: 600, letterSpacing: 1, transition: "all 0.2s",
-                opacity: soundMasterOn ? 1 : 0.3
-              }}>{choraleActive ? "⏹ STOP" : "▶ PLAY CHORDS"}</button>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                width: 26, height: 26, borderRadius: 4, cursor: "pointer",
+                display: "flex", alignItems: "center", justifyContent: "center",
+                transition: "all 0.2s", padding: 0, flexShrink: 0, opacity: soundMasterOn ? 1 : 0.3
+              }}>
+                {choraleActive ? (
+                  <svg width="10" height="10" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" rx="0.5" fill="currentColor"/></svg>
+                ) : (
+                  <svg width="10" height="10" viewBox="0 0 12 12"><polygon points="2.5,1 11,6 2.5,11" fill="currentColor"/></svg>
+                )}
+              </button>
               <div style={{ flex: 1 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9 }}>
-                  <span style={{ color: "#505070" }}>Tempo</span>
-                  <span style={{ color: poly.color }}>{choraleBpm} BPM</span>
+                  <span style={{ color: "#505070" }}>BPM</span>
+                  <span style={{ color: poly.color }}>{choraleBpm}</span>
                 </div>
                 <input type="range" min={20} max={400} value={choraleBpm}
                   onChange={e => setChoraleBpm(+e.target.value)}
